@@ -13,11 +13,16 @@
 #   ./update-azure-dat.sh --tags 'Sql.*,Storage.*' # SQL + Storage
 #   ./update-azure-dat.sh --file tags.json         # from a local JSON
 #   ./update-azure-dat.sh --output /tmp/azure.dat  # explicit output path
+#   ./update-azure-dat.sh --srs azure.srs          # also build a sing-box rule-set
+#   ./update-azure-dat.sh --srs-dir srs            # ... plus one rule-set per tag
 set -eu
 
 SOURCE_URL=${SOURCE_URL:-https://download.microsoft.com/download/7/1/D/71D86715-5596-4529-9B13-DA13A5DE5B63/ServiceTags_Public_latest.json}
 TAGS=${TAGS:-*}
 OUTPUT=${OUTPUT:-azure.dat}
+SRS=${SRS:-}
+SRS_DIR=${SRS_DIR:-}
+SING_BOX=${SING_BOX:-sing-box}
 LOCAL_JSON=
 
 usage() {
@@ -29,9 +34,12 @@ usage: update-azure-dat.sh [options]
   --tags LIST        comma-separated glob list: '*' (default), 'Sql.*',
                      'Sql.*,Storage.WestEurope'
   --output PATH      output .dat path (default: ./azure.dat)
+  --srs PATH         also write a sing-box rule-set (Hiddify) to PATH; needs sing-box
+  --srs-dir DIR      write one rule-set per Service Tag into DIR
+                     (<tag>.srs, e.g. storage-westeurope.srs); needs sing-box
   -h, --help         this help
 
-environment: SOURCE_URL, TAGS, OUTPUT
+environment: SOURCE_URL, TAGS, OUTPUT, SRS, SRS_DIR, SING_BOX (sing-box binary, default: sing-box)
 EOF
 }
 
@@ -41,10 +49,19 @@ while [ $# -gt 0 ]; do
 	--source) SOURCE_URL=$2; shift 2 ;;
 	--tags) TAGS=$2; shift 2 ;;
 	--output) OUTPUT=$2; shift 2 ;;
+	--srs) SRS=$2; shift 2 ;;
+	--srs-dir) SRS_DIR=$2; shift 2 ;;
 	-h | --help) usage; exit 0 ;;
 	*) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
 	esac
 done
+
+# Fail before the download: sing-box only compiles the rule-set, the .dat path
+# does not need it.
+if [ -n "$SRS$SRS_DIR" ] && ! command -v "$SING_BOX" >/dev/null 2>&1; then
+	echo "error: sing-box is required for --srs (set SING_BOX to its path)" >&2
+	exit 1
+fi
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/azure-dat.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT INT TERM
@@ -194,14 +211,87 @@ END {
 
 TAGS_COUNT=$(awk -F '\t' '!seen[$1]++ { n++ } END { print n + 0 }' "$TMP/pairs.txt")
 PREFIXES=$(wc -l <"$TMP/pairs.txt")
-SIZE=$(wc -c <"$DAT")
 
-if [ -f "$OUTPUT" ] && cmp -s "$DAT" "$OUTPUT" 2>/dev/null; then
-	echo "no changes: $OUTPUT (tags $TAGS_COUNT, prefixes $PREFIXES, $SIZE bytes)"
-	exit 0
+# --- pairs -> sing-box rule-set (.srs) --------------------------------------
+# Hiddify and other sing-box based clients read the compiled rule-set; the JSON
+# source form is built here and handed to sing-box, which also normalizes the
+# CIDR list. Output is deterministic, so an unchanged dataset keeps its bytes.
+SRS_FILE=$TMP/azure.srs
+if [ -n "$SRS" ]; then
+	LC_ALL=C awk -F '\t' '
+	BEGIN { printf "{\"version\":3,\"rules\":[{\"ip_cidr\":[" }
+	{ printf "%s\"%s\"", (n++ ? "," : ""), $2 }
+	END { print "]}]}" }
+	' "$TMP/pairs.txt" >"$TMP/azure.json"
+	"$SING_BOX" rule-set compile "$TMP/azure.json" -o "$SRS_FILE"
 fi
 
-mkdir -p "$(dirname "$OUTPUT")"
-cp "$DAT" "$OUTPUT.new"
-mv -f "$OUTPUT.new" "$OUTPUT"
-echo "built $OUTPUT: tags $TAGS_COUNT, prefixes $PREFIXES, $SIZE bytes"
+# One rule-set per tag: rules inside a single rule-set are OR-ed, so a client
+# cannot pick one tag out of azure.srs -- it needs its own file.
+SRS_TAGS=$TMP/srs
+if [ -n "$SRS_DIR" ]; then
+	mkdir -p "$SRS_TAGS"
+	LC_ALL=C awk -F '\t' -v dir="$SRS_TAGS" '
+	function close_tag() {
+		if (n) { printf "]}]}" > file; close(file) }
+	}
+	$1 != tag {
+		close_tag()
+		tag = $1
+		name = tolower(substr(tag, 7))  # drop the AZURE- prefix
+		if (name in seen) {
+			printf "error: tag names collide on %s\n", name > "/dev/stderr"
+			exit 1
+		}
+		seen[name] = 1
+		file = dir "/" name ".json"
+		printf "{\"version\":3,\"rules\":[{\"ip_cidr\":[" > file
+		n = 0
+	}
+	{ printf "%s\"%s\"", (n++ ? "," : ""), $2 > file }
+	END { close_tag() }
+	' "$TMP/pairs.txt"
+
+	for f in "$SRS_TAGS"/*.json; do
+		"$SING_BOX" rule-set compile "$f" -o "${f%.json}.srs"
+	done
+fi
+
+# --- publish ----------------------------------------------------------------
+# Each target is replaced only when its bytes differ, so the workflow can tell
+# whether anything changed.
+publish() {
+	if [ -f "$2" ] && cmp -s "$1" "$2" 2>/dev/null; then
+		echo "no changes: $2 ($(wc -c <"$2") bytes)"
+		return 0
+	fi
+	mkdir -p "$(dirname "$2")"
+	cp "$1" "$2.new"
+	mv -f "$2.new" "$2"
+	echo "built $2: $(wc -c <"$2") bytes"
+}
+
+publish "$DAT" "$OUTPUT"
+echo "  tags $TAGS_COUNT, prefixes $PREFIXES"
+if [ -n "$SRS" ]; then
+	publish "$SRS_FILE" "$SRS"
+fi
+if [ -n "$SRS_DIR" ]; then
+	# Same rule for a whole directory: rewrite what differs and drop files of
+	# tags that disappeared, so the folder always matches the current source.
+	mkdir -p "$SRS_DIR"
+	updated=0
+	for f in "$SRS_TAGS"/*.srs; do
+		dst="$SRS_DIR/$(basename "$f")"
+		if [ -f "$dst" ] && cmp -s "$f" "$dst"; then continue; fi
+		cp "$f" "$dst.new"
+		mv -f "$dst.new" "$dst"
+		updated=$((updated + 1))
+	done
+	removed=0
+	for f in "$SRS_DIR"/*.srs; do
+		[ -f "$f" ] || continue
+		[ -f "$SRS_TAGS/$(basename "$f")" ] || { rm -f "$f"; removed=$((removed + 1)); }
+	done
+	echo "built $SRS_DIR: $(ls "$SRS_TAGS"/*.srs | wc -l) rule-sets ($updated updated, $removed removed)"
+fi

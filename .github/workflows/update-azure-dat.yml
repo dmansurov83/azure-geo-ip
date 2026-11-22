@@ -13,6 +13,10 @@ concurrency:
   group: update-azure-dat
   cancel-in-progress: false
 
+env:
+  # bump to refresh the sing-box used to compile azure.srs
+  SING_BOX_VERSION: 1.14.4
+
 jobs:
   update:
     runs-on: ubuntu-latest
@@ -20,22 +24,34 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build azure.dat from Azure Service Tags
-        run: sh ./update-azure-dat.sh --output azure.dat
+      - name: Install sing-box
+        run: |
+          url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o sing-box.tar.gz "$url"
+          tar -xzf sing-box.tar.gz
+          install -m 0755 "sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box" /usr/local/bin/sing-box
+          sing-box version
 
-      - name: Verify dataset
+      - name: Build datasets from Azure Service Tags
+        run: sh ./update-azure-dat.sh --output azure.dat --srs azure.srs --srs-dir srs
+
+      - name: Verify datasets
         run: |
           test -s azure.dat
+          test -s azure.srs
+          test -s srs/storage.srs
           echo "azure.dat: $(wc -c < azure.dat) bytes"
+          echo "azure.srs: $(wc -c < azure.srs) bytes"
+          echo "srs/: $(ls srs/*.srs | wc -l) rule-sets, $(du -sh srs | cut -f1)"
 
       - name: Commit and push if changed
         run: |
-          if git diff --quiet -- azure.dat; then
-            echo "azure.dat is already up to date"
+          git add -A -- azure.dat azure.srs srs
+          if git diff --cached --quiet; then
+            echo "datasets are already up to date"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add azure.dat
-          git commit -m "chore: refresh azure.dat from Azure Service Tags"
+          git commit -m "chore: refresh azure.dat, azure.srs and srs/ from Azure Service Tags"
           git push
